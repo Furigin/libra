@@ -27,12 +27,18 @@ export const DEFAULT_SETTINGS = {
   dailyGoalMin: 60,       // цель учёбы в день (для серии дней)
   dayStartHour: 4,        // «день» начинается в 04:00, чтобы ночная учёба шла в прошлый день
   sound: true,
+  remind: {
+    playEveryMin: 30,     // «играешь уже N мин — отдохни» каждые N минут игры подряд (0 — выкл)
+    studyEveryMin: 50,    // «учишься уже N мин без перерыва» (0 — выкл)
+    goalHour: 19,         // с этого часа напоминать, если цель по учёбе не выполнена (0 — выкл)
+  },
 };
 
 // Склеивает сохранённые настройки с дефолтными (если добавились новые поля)
 export function mergeSettings(saved) {
   const s = { ...DEFAULT_SETTINGS, ...(saved || {}) };
   s.pomo = { ...DEFAULT_SETTINGS.pomo, ...((saved && saved.pomo) || {}) };
+  s.remind = { ...DEFAULT_SETTINGS.remind, ...((saved && saved.remind) || {}) };
   if (!Array.isArray(s.subjects) || s.subjects.length === 0) s.subjects = DEFAULT_SETTINGS.subjects;
   return s;
 }
@@ -157,6 +163,22 @@ export function currentRate(sessions, now) {
   return study.reduce((acc, s) => acc + Number(s.ratio || 1), 0);
 }
 
+// ---------- Сколько уже подряд ----------
+// Текущий непрерывный блок игры или учёбы: { start, min } или null, если сейчас ничего не идёт.
+// Перерывы короче gapMs (alt-tab, смена игры) блок не рвут. Перерыв помодоро (5 мин) — рвёт.
+export function continuousBlock(sessions, kind, now, gapMs = 3 * MIN) {
+  const list = sessions.filter((s) => !s.deleted && s.kind === kind);
+  if (!list.some((s) => isActive(s, now))) return null;
+  const blocks = [];
+  for (const [a, b] of mergeIntervals(list.map((s) => sessionInterval(s, now)))) {
+    const last = blocks[blocks.length - 1];
+    if (last && a - last[1] <= gapMs) last[1] = Math.max(last[1], b);
+    else blocks.push([a, b]);
+  }
+  const cur = blocks[blocks.length - 1];
+  return cur ? { start: cur[0], min: (cur[1] - cur[0]) / MIN } : null;
+}
+
 // ---------- Дни ----------
 // Начало «дня» (с учётом dayStartHour) для момента ts
 export function dayStart(ts, dayStartHour) {
@@ -202,7 +224,9 @@ export function streak(sessions, now, settings) {
 
 // ---------- Помодоро ----------
 // Состояние хранится в profile.state.pomo:
-//   { phase: 'idle' | 'focus' | 'break' | 'ready', phaseStart, phaseEnd, done, sessionId, subject }
+//   { phase: 'idle' | 'focus' | 'break' | 'ready' | 'paused', phaseStart, phaseEnd, done, sessionId, subject }
+//   paused — фокус на паузе: { remaining, total } — сколько осталось и сколько было всего (мс).
+//            Время не идёт, сама пауза не заканчивается.
 //   ready — перерыв закончился, ждём, пока нажмёшь «Начать фокус» (сам фокус не стартует,
 //           иначе учёба засчитывалась бы, пока тебя нет).
 export const POMO_IDLE = { phase: 'idle', done: 0 };

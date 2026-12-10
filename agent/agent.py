@@ -19,7 +19,7 @@ import time
 import uuid
 import webbrowser
 import winreg
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -86,7 +86,10 @@ class Agent:
         self.balance = None
         self.prev_balance = None
         self.notified_pomo = set() # какие концы фаз помодоро уже объявили
+        self.remind_seen = {}      # «блок игры/учёбы» -> сколько раз уже напомнили
+        self.last_goal_remind = 0.0
         self.icon = None
+        self.window = None         # окно программы (pywebview)
         self.stop_event = threading.Event()
         self.restore_state()
 
@@ -261,9 +264,54 @@ class Agent:
             if events and key not in self.notified_pomo:
                 self.notified_pomo.add(key)
                 if "breakDone" in events:
-                    self.notify("Перерыв окончен", "Пора обратно — жми «Начать фокус» на сайте.")
+                    self.notify("Перерыв окончен", "Пора обратно — жми «Начать фокус».")
                 elif "focusDone" in events:
                     self.notify("Фокус окончен", "Перерыв! Встань, разомнись.")
+
+        self.check_reminders(t, rows, settings)
+
+    def check_reminders(self, t: float, rows: list[dict], settings: dict):
+        """«Играешь уже N мин — отдохни», «учишься без перерыва», «цель дня не выполнена».
+        Такие же правила в docs/js/app.js (checkReminders) — держим одинаковыми."""
+        r = {"playEveryMin": 30, "studyEveryMin": 50, "goalHour": 19, **(settings.get("remind") or {})}
+        rules = [
+            ("play", r["playEveryMin"], lambda m: ("Пора отдохнуть от игры",
+                f"Играешь уже {B.fmt_min(m)}. Встань, разомни спину и глаза минут на 5–10.")),
+            ("study", r["studyEveryMin"], lambda m: ("Сделай перерыв",
+                f"Учишься уже {B.fmt_min(m)} без перерыва. 5–10 минут отдыха — и голова снова варит.")),
+        ]
+        for kind, every, text in rules:
+            if not every:
+                continue
+            block = B.continuous_block(rows, kind, t)
+            if not block:
+                continue
+            start, minutes = block
+            times = int(minutes // every)
+            key = (kind, start)
+            if times >= 1 and self.remind_seen.get(key, 0) < times:
+                self.remind_seen[key] = times
+                title, body = text(minutes)
+                if kind == "play" and self.balance is not None:
+                    body += f" На балансе: {B.fmt_min(self.balance)}."
+                self.notify(title, body)
+
+        # Цель дня: вечером раз в 2 часа, если сейчас не учишься
+        goal_hour = r["goalHour"]
+        now_local = datetime.fromtimestamp(t / 1000)
+        if goal_hour and now_local.hour >= goal_hour and t - self.last_goal_remind > 2 * 3600_000 \
+                and not any(s["kind"] == "study" and B.is_active(s, t) for s in rows):
+            day_start_hour = settings.get("dayStartHour", 4)
+            start = now_local.replace(hour=day_start_hour, minute=0, second=0, microsecond=0)
+            if now_local.hour < day_start_hour:
+                start -= timedelta(days=1)
+            frm = start.timestamp() * 1000
+            studied = B.study_minutes_between(rows, t, frm, frm + 24 * 3600_000)
+            goal = settings.get("dailyGoalMin", 60)
+            if studied < goal:
+                self.last_goal_remind = t
+                self.notify("Цель на сегодня ещё не выполнена",
+                            f"Учёба: {B.fmt_min(studied)} из {B.fmt_min(goal)}. Самое время позаниматься.")
 
     # ---------- трей ----------
     def status_text(self) -> str:
@@ -324,7 +372,8 @@ def set_autostart(on: bool):
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
         if on:
             pythonw = Path(sys.executable).with_name("pythonw.exe")
-            winreg.SetValueEx(k, RUN_NAME, 0, winreg.REG_SZ, f'"{pythonw}" "{HERE / "agent.py"}"')
+            # --tray: при старте Windows окно не показываем, только значок
+            winreg.SetValueEx(k, RUN_NAME, 0, winreg.REG_SZ, f'"{pythonw}" "{HERE / "agent.py"}" --tray')
         else:
             try:
                 winreg.DeleteValue(k, RUN_NAME)
@@ -346,20 +395,87 @@ def main():
             agent.step()
             time.sleep(2)
 
+    if not single_instance():
+        log.info("программа уже запущена — второй экземпляр не нужен")
+        return
+
     import pystray
+    import webview
     from pystray import Menu, MenuItem as Item
 
     site_url = agent.env.get("SITE_URL", "")
+    if not site_url:
+        raise SystemExit("В agent/.env не заполнен SITE_URL")
+    quitting = threading.Event()
+
+    # ---------- окно: тот же сайт, но внутри программы ----------
+    class JsApi:
+        """То, что сайт в окне может спросить у программы (window.pywebview.api.*)."""
+        def get_login(self):
+            return {"email": agent.env.get("EMAIL", ""), "password": agent.env.get("PASSWORD", "")}
+
+    sep = "&" if "?" in site_url else "?"
+    window = webview.create_window(
+        "StudyBalance", f"{site_url}{sep}app=1", js_api=JsApi(),
+        width=480, height=860, min_size=(380, 560),
+        background_color="#0f1115", hidden="--tray" in sys.argv,
+    )
+    agent.window = window
+
+    def on_closing():
+        # Крестик прячет окно в трей, а не закрывает программу
+        if quitting.is_set():
+            return True
+        window.hide()
+        return False
+
+    window.events.closing += on_closing
+
+    def show_window(*_):
+        window.show()
+        try:
+            window.restore()  # если было свёрнуто
+        except Exception:
+            pass
+
+    def run_in_site(js_call: str, fallback: str):
+        """Вызывает функцию сайта (window.sbApp.*) — так пауза/помодоро работают одинаково и на сайте, и тут.
+        evaluate_js не ждёт промисы, поэтому результат кладём в window.__sbLast и читаем чуть позже."""
+        def job():
+            try:
+                window.evaluate_js(
+                    "window.__sbLast = null;"
+                    f"window.sbApp ? window.sbApp.{js_call}.then(r => window.__sbLast = r)"
+                    " : (window.__sbLast = 'Окно ещё загружается, попробуй через пару секунд'); 0")
+                result = None
+                for _ in range(20):  # ждём до 4 секунд
+                    time.sleep(0.2)
+                    result = window.evaluate_js("window.__sbLast")
+                    if result:
+                        break
+                agent.notify("StudyBalance", result if isinstance(result, str) else fallback)
+            except Exception as e:
+                log.warning("не получилось вызвать сайт: %s", e)
+                agent.notify("StudyBalance", "Окно ещё не загрузилось, попробуй через пару секунд.")
+            agent.last_pull = 0  # сразу забрать изменения с сервера
+        threading.Thread(target=job, daemon=True).start()
 
     def on_quit(icon, _item):
+        quitting.set()
         agent.stop_event.set()
         icon.stop()
+        window.destroy()
 
     menu = Menu(
         Item(lambda _: agent.status_text(), None, enabled=False),
         Item(lambda _: agent.current_text(), None, enabled=False),
         Menu.SEPARATOR,
-        Item("Открыть сайт", lambda *_: webbrowser.open(site_url), default=True, enabled=bool(site_url)),
+        Item("Открыть StudyBalance", show_window, default=True),
+        Item("Пауза / продолжить учёбу", lambda *_: run_in_site("togglePause()", "Готово")),
+        Item("Начать помодоро", lambda *_: run_in_site("startPomodoro()", "Помодоро запущен")),
+        Item("Остановить всё", lambda *_: run_in_site("stopAll()", "Всё остановлено")),
+        Menu.SEPARATOR,
+        Item("Открыть сайт в браузере", lambda *_: webbrowser.open(site_url)),
         Item("Запускать вместе с Windows", lambda *_: set_autostart(not autostart_enabled()),
              checked=lambda _: autostart_enabled()),
         Item("Открыть папку программы", lambda *_: os.startfile(HERE)),
@@ -373,7 +489,24 @@ def main():
         ic.visible = True
         threading.Thread(target=agent.run_loop, daemon=True).start()
 
-    icon.run(setup=setup)
+    # Значок в трее крутится в своём потоке, а главный поток отдаём окну (pywebview этого требует)
+    icon.run_detached(setup=setup)
+    webview.start(private_mode=False, storage_path=str(HERE / "webdata"))
+
+    # окно закрыто через «Выход» — дожидаемся, пока агент закроет сессию и отправит данные
+    quitting.set()
+    agent.stop_event.set()
+    icon.stop()
+    time.sleep(2)
+
+
+def single_instance() -> bool:
+    """Не даём запустить программу дважды (иначе игра засчитается два раза)."""
+    import ctypes
+    global _mutex  # держим ссылку, пока программа жива
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _mutex = kernel32.CreateMutexW(None, False, "StudyBalanceAgentMutex")
+    return ctypes.get_last_error() != 183  # 183 = ERROR_ALREADY_EXISTS
 
 
 if __name__ == "__main__":

@@ -82,6 +82,37 @@ def compute_balance(sessions: list[dict], now: float) -> float:
     return earned + adjust - spent
 
 
+def continuous_block(sessions: list[dict], kind: str, now: float, gap_ms: float = 3 * MIN):
+    """Текущий непрерывный блок игры/учёбы: (start_ms, minutes) или None (как continuousBlock в core.js)."""
+    items = [s for s in sessions if not s.get("deleted") and s["kind"] == kind]
+    if not any(is_active(s, now) for s in items):
+        return None
+    blocks = []
+    for a, b in merge_intervals([list(session_interval(s, now)) for s in items]):
+        if blocks and a - blocks[-1][1] <= gap_ms:
+            blocks[-1][1] = max(blocks[-1][1], b)
+        else:
+            blocks.append([a, b])
+    if not blocks:
+        return None
+    start, end = blocks[-1]
+    return start, (end - start) / MIN
+
+
+def study_minutes_between(sessions: list[dict], now: float, frm: float, to: float) -> float:
+    """Чистое время учёбы за период (без кусков, когда шла игра) — для напоминания о цели дня."""
+    live = [s for s in sessions if not s.get("deleted")]
+    play = merge_intervals([list(session_interval(s, now)) for s in live if s["kind"] == "play"])
+    total = 0.0
+    for s in live:
+        if s["kind"] == "study":
+            a, b = session_interval(s, now)
+            a, b = max(a, frm), min(b, to)
+            if b > a:
+                total += (b - a) - _overlap(a, b, play)
+    return total / MIN
+
+
 def advance_pomo(pomo: dict, settings: dict, now: float) -> tuple[dict, list[str]]:
     """Продвигает помодоро по времени (как advancePomo в core.js). Возвращает (pomo, events)."""
     p = dict(pomo or {"phase": "idle", "done": 0})

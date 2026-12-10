@@ -22,6 +22,10 @@ const ui = {
   editingId: null,
 };
 
+// Сайт открыт внутри программы для ПК (окно агента грузит его с ?app=1).
+// Тогда уведомления и звуки показывает сама программа, а сайт их не дублирует.
+const IN_APP = new URLSearchParams(location.search).has('app');
+
 let homeSignature = '';     // если изменилась — перерисовываем главный экран целиком
 let prevBalance = null;     // для уведомлений «время заканчивается»
 let streakCache = null;     // серия дней считается только при изменении данных
@@ -84,6 +88,7 @@ async function stopManual(kinds = ['study', 'play', 'rest']) {
 
 async function startStudy() {
   await stopManual();
+  await clearStudyPaused();
   const now = Date.now();
   const subject = currentSubject();
   await store.saveSession({
@@ -132,12 +137,80 @@ async function pomoStop() {
   await setPomo({ ...C.POMO_IDLE });
 }
 
+// ---------- пауза ----------
+// Помодоро: кусок до паузы засчитывается, но БЕЗ бонуса; бонус дадут, если досидишь остаток.
+async function pomoPause() {
+  const p = getPomo();
+  if (p.phase !== 'focus') return;
+  const now = Date.now();
+  const s = store.sessions.get(p.sessionId);
+  if (s && !s.ended_at) await store.saveSession({ ...s, ended_at: iso(Math.max(now, Date.parse(s.started_at))), bonus_pct: 0 });
+  await setPomo({
+    ...p, phase: 'paused', sessionId: null, pausedAt: now,
+    remaining: Math.max(0, p.phaseEnd - now), total: p.phaseEnd - p.phaseStart,
+  });
+}
+
+async function pomoResume() {
+  const p = getPomo();
+  if (p.phase !== 'paused') return;
+  await stopManual();
+  const now = Date.now();
+  const id = C.uuid();
+  await store.saveSession({
+    id, kind: 'study', label: p.subject, source: 'manual',
+    started_at: iso(now), planned_end: iso(now + p.remaining),
+    ratio: subjectRatio(p.subject), bonus_pct: settings.pomo.bonusPct,
+  });
+  await setPomo({
+    phase: 'focus', phaseStart: now - (p.total - p.remaining), phaseEnd: now + p.remaining,
+    done: p.done || 0, sessionId: id, subject: p.subject,
+  });
+}
+
+// Учёба секундомером: пауза = закрыть кусок и запомнить предмет, «Продолжить» = новый кусок
+function stopwatchStudy(now = Date.now()) {
+  const pomoId = getPomo().sessionId;
+  return activeSessions(now).find((s) => s.kind === 'study' && s.source === 'manual' && s.id !== pomoId && !(s.bonus_pct > 0));
+}
+
+async function studyPause() {
+  const s = stopwatchStudy();
+  if (!s) return;
+  await endSession(s);
+  store.profile.state = { ...(store.profile.state || {}), studyPaused: { subject: s.label, pausedAt: Date.now() } };
+  await store.saveProfile();
+}
+
+async function studyResume() {
+  const sp = store.profile.state?.studyPaused;
+  if (sp && settings.subjects.some((x) => x.name === sp.subject)) ui.subject = sp.subject;
+  await startStudy(); // startStudy сам сбросит studyPaused
+}
+
+async function clearStudyPaused() {
+  if (!store.profile.state?.studyPaused) return;
+  const { studyPaused, ...rest } = store.profile.state;
+  store.profile.state = rest;
+  await store.saveProfile();
+}
+
+// Одна кнопка «пауза/продолжить» — её же дёргает пункт меню в трее программы для ПК
+async function togglePause() {
+  const p = getPomo();
+  if (p.phase === 'focus') { await pomoPause(); return 'Помодоро на паузе'; }
+  if (p.phase === 'paused') { await pomoResume(); return 'Помодоро продолжается'; }
+  if (stopwatchStudy()) { await studyPause(); return 'Учёба на паузе'; }
+  if (store.profile.state?.studyPaused) { await studyResume(); return 'Учёба продолжается'; }
+  return 'Сейчас нечего ставить на паузу';
+}
+
 // =====================================================================
 //  Звук и уведомления
 // =====================================================================
 let audioCtx = null;
 function beep(pattern = [880, 0, 880]) {
-  if (!settings.sound) return;
+  if (!settings.sound || IN_APP) return;
   try {
     audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
     let t = audioCtx.currentTime;
@@ -158,6 +231,7 @@ function beep(pattern = [880, 0, 880]) {
 
 async function notify(title, body) {
   toast(`${title}. ${body}`);
+  if (IN_APP) return; // в программе для ПК уведомления Windows показывает сама программа
   if (!('Notification' in window) || Notification.permission !== 'granted') return;
   try {
     // На Android уведомления работают только через service worker
@@ -213,13 +287,51 @@ async function tickInner() {
   }
   prevBalance = bal;
 
-  // 4) Перерисовка
+  // 4) Напоминания «не засиживайся» (в программе для ПК их показывает сама программа)
+  if (!IN_APP) checkReminders(now);
+
+  // 5) Перерисовка
   if (ui.tab === 'home') {
     if (homeSignatureNow(now) !== homeSignature) renderHome();
     else updateHomeNumbers(now);
   }
   updateHeader();
   updateTitle(now);
+}
+
+// ---------- Напоминания ----------
+// Такие же есть в agent/agent.py (check_reminders) — тексты и правила держим одинаковыми.
+const remindSeen = {};     // «блок игры/учёбы» -> сколько раз уже напомнили
+let lastGoalRemind = 0;
+
+function checkReminders(now) {
+  const r = settings.remind;
+  const rules = [
+    ['play', r.playEveryMin, (m) => ['Пора отдохнуть от игры', `Играешь уже ${C.fmtMin(m)}. Встань, разомни спину и глаза минут на 5–10.`]],
+    ['study', r.studyEveryMin, (m) => ['Сделай перерыв', `Учишься уже ${C.fmtMin(m)} без перерыва. 5–10 минут отдыха — и голова снова варит.`]],
+  ];
+  for (const [kind, every, text] of rules) {
+    if (!every) continue;
+    const block = C.continuousBlock(store.list, kind, now);
+    if (!block) continue;
+    const times = Math.floor(block.min / every);
+    const key = kind + block.start;
+    if (times >= 1 && (remindSeen[key] || 0) < times) {
+      remindSeen[key] = times;
+      beep([660, 880]);
+      notify(...text(block.min));
+    }
+  }
+  // Цель на день не выполнена — напоминаем вечером раз в 2 часа (если сейчас не учишься)
+  if (r.goalHour > 0 && new Date(now).getHours() >= r.goalHour && now - lastGoalRemind > 2 * 3600_000
+      && !activeSessions(now).some((s) => s.kind === 'study')) {
+    const [from, to] = todayRange(now);
+    const studied = C.computeBalance(store.list, now, from, to).studyMin;
+    if (studied < settings.dailyGoalMin) {
+      lastGoalRemind = now;
+      notify('Цель на сегодня ещё не выполнена', `Учёба: ${C.fmtMin(studied)} из ${C.fmtMin(settings.dailyGoalMin)}. Самое время позаниматься.`);
+    }
+  }
 }
 
 // =====================================================================
@@ -254,7 +366,7 @@ function homeSignatureNow(now) {
   const p = getPomo();
   const bal = C.computeBalance(store.list, now).balance;
   return JSON.stringify([
-    activeSessions(now).map((s) => s.id + s.kind), p.phase, p.done, p.sessionId,
+    activeSessions(now).map((s) => s.id + s.kind), p.phase, p.done, p.sessionId, store.profile.state?.studyPaused?.pausedAt,
     warnings(now).map((w) => w[1]), balanceState(bal), store.status, settings.subjects.map((s) => s.name), ui.subject,
   ]);
 }
@@ -298,8 +410,22 @@ function renderHome() {
               <div class="muted small">${KIND_NAME[s.kind]}${s.source === 'agent' ? ' · заметила программа на ПК' : ''}${s.kind === 'study' ? ` · ×${s.ratio}` : ''}</div>
             </div>
             <span class="mono" id="dur-${s.id}"></span>
+            ${s.source === 'manual' && s.kind === 'study' ? `<button class="btn small ghost" data-action="study-pause">Пауза</button>` : ''}
             ${s.source === 'manual' ? `<button class="btn small ghost" data-action="stop" data-id="${s.id}">Стоп</button>` : ''}
           </div>`).join('')}
+      </div>` : ''}
+
+    ${store.profile.state?.studyPaused ? `
+      <div class="card paused-card">
+        <div class="active-row">
+          <span class="dot study"></span>
+          <div class="active-info">
+            <div class="active-label">Учёба на паузе · ${esc(store.profile.state.studyPaused.subject)}</div>
+            <div class="muted small">на паузе <span id="paused-for"></span></div>
+          </div>
+          <button class="btn small primary study" data-action="study-resume">Продолжить</button>
+          <button class="btn small ghost" data-action="study-clear">Закончить</button>
+        </div>
       </div>` : ''}
 
     <div class="card">
@@ -332,12 +458,16 @@ function pomoCard(p) {
     focus: `Фокус · ${esc(p.subject || '')}`,
     break: p.long ? 'Длинный перерыв' : 'Перерыв',
     ready: 'Перерыв окончен',
+    paused: `Пауза · ${esc(p.subject || '')}`,
   }[p.phase];
   const every = settings.pomo.every;
   const filled = p.phase === 'break' && p.long ? every : (p.done || 0) % every;
   const dots = Array.from({ length: every }, (_, i) => `<span class="pdot ${i < filled ? 'on' : ''}"></span>`).join('');
   const buttons = {
-    focus: `<button class="btn ghost" data-action="pomo-stop">Прервать (без бонуса)</button>`,
+    focus: `<button class="btn" data-action="pomo-pause">Пауза</button>
+            <button class="btn ghost" data-action="pomo-stop">Прервать (без бонуса)</button>`,
+    paused: `<button class="btn primary study" data-action="pomo-resume">Продолжить</button>
+             <button class="btn ghost" data-action="pomo-stop">Закончить</button>`,
     break: `<button class="btn primary study" data-action="pomo-start">Пропустить перерыв</button>
             <button class="btn ghost" data-action="pomo-stop">Закончить</button>`,
     ready: `<button class="btn primary study" data-action="pomo-start">Начать фокус</button>
@@ -352,7 +482,7 @@ function pomoCard(p) {
         </svg>
         <div class="pomo-center">
           <div class="pomo-left mono" id="pomo-left"></div>
-          <div class="muted small">${p.phase === 'focus' ? `бонус +${settings.pomo.bonusPct}%` : ''}</div>
+          <div class="muted small">${p.phase === 'focus' ? `бонус +${settings.pomo.bonusPct}%` : p.phase === 'paused' ? 'на паузе' : ''}</div>
         </div>
       </div>
       <div class="pomo-side">
@@ -391,13 +521,18 @@ function updateHomeNumbers(now) {
   const ring = document.getElementById('pomo-ring');
   if (ring) {
     let left = 0, frac = 1;
-    if (p.phaseEnd) {
+    if (p.phase === 'paused') {
+      left = p.remaining;
+      frac = 1 - p.remaining / p.total;
+    } else if (p.phaseEnd) {
       left = Math.max(0, p.phaseEnd - now);
       frac = 1 - left / (p.phaseEnd - p.phaseStart);
     }
     ring.style.strokeDasharray = `${(frac * 100).toFixed(2)} 100`;
     setText('pomo-left', p.phase === 'ready' ? 'готов?' : C.fmtClock(left));
   }
+  const sp = store.profile.state?.studyPaused;
+  if (sp) setText('paused-for', C.fmtClock(now - sp.pausedAt));
 }
 
 // Заголовок вкладки: таймер помодоро или баланс (видно, даже когда открыта другая вкладка)
@@ -636,6 +771,16 @@ function renderSettings() {
     </div>
 
     <div class="card">
+      <div class="card-title">Напоминания «не засиживайся»</div>
+      <div class="grid2">
+        <label class="field">Отдохни от игры каждые, мин (0 — выкл) ${num('remind.playEveryMin', settings.remind.playEveryMin, 'min="0"')}</label>
+        <label class="field">Перерыв в учёбе каждые, мин (0 — выкл) ${num('remind.studyEveryMin', settings.remind.studyEveryMin, 'min="0"')}</label>
+        <label class="field">Напомнить про цель дня после, ч (0 — выкл) ${num('remind.goalHour', settings.remind.goalHour, 'min="0" max="23"')}</label>
+      </div>
+      <p class="muted small">Считается время подряд: короткий alt-tab не сбрасывает счётчик, перерыв помодоро сбрасывает.</p>
+    </div>
+
+    <div class="card">
       <div class="card-title">Звук и уведомления</div>
       <label class="field check"><input type="checkbox" data-setting="sound" ${settings.sound ? 'checked' : ''}> Звук</label>
       <p class="muted small">Уведомления: ${notifState}</p>
@@ -726,6 +871,11 @@ const actions = {
   'rest': startRest,
   'pomo-start': pomoStartFocus,
   'pomo-stop': pomoStop,
+  'pomo-pause': pomoPause,
+  'pomo-resume': pomoResume,
+  'study-pause': studyPause,
+  'study-resume': studyResume,
+  'study-clear': clearStudyPaused,
   'stop': (btn) => { const s = store.sessions.get(btn.dataset.id); if (s) return endSession(s); },
   'add-entry': () => openEntry(null),
   'edit': (btn) => openEntry(btn.dataset.id),
@@ -830,9 +980,37 @@ store.onChange = () => {
   else renderCurrent();
 };
 
+// ---------- Связь с программой для ПК ----------
+// Трей программы вызывает эти функции через окно (evaluate_js), чтобы не дублировать логику в Python.
+window.sbApp = {
+  togglePause: () => togglePause(),
+  startPomodoro: async () => { await pomoStartFocus(); return `Помодоро: ${currentSubject()}`; },
+  stopAll: async () => { await pomoStop(); await stopManual(); await clearStudyPaused(); return 'Всё остановлено'; },
+};
+
+// В окне программы входим сами — почта и пароль берутся из agent/.env через pywebview
+function pywebviewApi() {
+  return new Promise((resolve) => {
+    if (window.pywebview?.api) return resolve(window.pywebview.api);
+    window.addEventListener('pywebviewready', () => resolve(window.pywebview.api), { once: true });
+    setTimeout(() => resolve(null), 5000);
+  });
+}
+
+async function appAutoLogin() {
+  if (!IN_APP || store.mode !== 'cloud' || store.user) return;
+  const api = await pywebviewApi();
+  const creds = api && await api.get_login();
+  if (creds?.email && creds?.password) {
+    try { await store.signIn(creds.email, creds.password); }
+    catch (e) { toast('Автовход не удался: ' + e.message + '. Проверь EMAIL и PASSWORD в agent/.env'); }
+  }
+}
+
 async function start() {
   try {
     await store.init();
+    await appAutoLogin();
   } catch (e) {
     console.error(e);
     toast('Не удалось подключиться к облаку: ' + e.message);
