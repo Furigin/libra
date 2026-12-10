@@ -190,6 +190,8 @@ input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--study); 
 .steps li { margin-bottom: 6px; }
 code { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 1px 6px; font-size: 13px; }
 .copy-row { display: grid; grid-template-columns: 70px 1fr auto; gap: 8px; align-items: center; margin-bottom: 8px; }
+.code-area { width: 100%; margin-top: 8px; background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 10px; padding: 8px; font: 12px/1.4 ui-monospace, Consolas, monospace; }
+details summary { cursor: pointer; margin: 8px 0; }
 .copy-row code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block; padding: 6px 8px; }
 
 /* ---------- нижнее меню ---------- */

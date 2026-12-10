@@ -865,7 +865,43 @@ function iphoneSection() {
       <button class="btn ghost small" data-action="iphone-test">Проверить связь</button>
       <button class="btn ghost small danger" data-action="iphone-reset">Сменить код</button>
     </div>
-    <p class="muted small">Код — как пароль только для записи игры: не публикуй его. «Сменить код» отключит старые автоматизации, их нужно будет поправить.</p>`;
+    <p class="muted small">Код — как пароль только для записи игры: не публикуй его. «Сменить код» отключит старые автоматизации, их нужно будет поправить.</p>
+
+    <div class="divider"></div>
+    <div class="card-title">Виджет на экран «Домой» и экран блокировки</div>
+    <p class="muted small">Показывает, сколько можно играть (во время игры — живой обратный отсчёт), что сейчас идёт и таймер помодоро.</p>
+    <ol class="steps">
+      <li>Установи из App Store бесплатное приложение <b>Scriptable</b>.</li>
+      <li>Нажми <b>«Скопировать скрипт виджета»</b> ниже (твой код уже внутри).</li>
+      <li>Открой Scriptable → <b>+</b> вверху справа → долгое нажатие на пустом поле → <b>Вставить</b>. Нажми на название вверху (Untitled Script) и назови <code>StudyBalance</code>. Нажми <b>▶</b> внизу справа — должен показаться виджет. Потом <b>Done</b>.</li>
+      <li>Экран «Домой»: долгое нажатие на пустом месте → <b>Изменить</b> (вверху слева) → <b>Добавить виджет</b> → найди <b>Scriptable</b> → выбери маленький или средний → <b>Добавить виджет</b>.</li>
+      <li>Долгое нажатие на новый виджет → <b>Изменить виджет</b> → <b>Script</b> → выбери <code>StudyBalance</code>.</li>
+      <li>Экран блокировки (по желанию): долгое нажатие на заблокированном экране → <b>Настроить</b> → <b>Экран блокировки</b> → нажми на место для виджетов → <b>Scriptable</b> → потом нажми на добавленный виджет и выбери тот же скрипт.</li>
+    </ol>
+    <div class="btn-row">
+      <button class="btn primary" data-action="copy-widget">Скопировать скрипт виджета</button>
+    </div>
+    <details class="small muted">
+      <summary>Не копируется? Показать скрипт</summary>
+      <textarea id="widget-code" readonly rows="6" class="code-area">${esc(widgetScript() || 'Скрипт ещё загружается, открой раздел заново через пару секунд')}</textarea>
+    </details>
+    <p class="muted small">Цифры обновляются примерно раз в 5–15 минут — так решает iOS. Таймер во время игры и помодоро тикает вживую.</p>`;
+}
+
+// Шаблон скрипта виджета (docs/widget/widget.js) грузим заранее:
+// iPhone разрешает копировать в буфер только сразу по нажатию, без ожидания сети.
+let widgetTemplate = null;
+fetch('widget/widget.js').then((r) => (r.ok ? r.text() : null)).then((txt) => { widgetTemplate = txt; }).catch(() => {});
+
+function widgetScript() {
+  const secret = store.profile.phone_secret;
+  if (!widgetTemplate || !secret) return null;
+  const site = location.origin + location.pathname.replace(/index\.html$/, '');
+  return widgetTemplate
+    .replace("'__SECRET__'", JSON.stringify(secret).replace(/"/g, "'"))
+    .replace("'__SUPABASE_URL__'", `'${SUPABASE_URL}'`)
+    .replace("'__SUPABASE_KEY__'", `'${SUPABASE_KEY}'`)
+    .replace("'__SITE_URL__'", `'${site}'`);
 }
 
 function newPhoneSecret() {
@@ -935,6 +971,17 @@ const actions = {
   'iphone-test': async () => {
     try { toast('Связь есть: ' + await store.testPhoneEvent(store.profile.phone_secret)); }
     catch (e) { toast('Не работает: ' + e.message); }
+  },
+  'copy-widget': async () => {
+    const code = widgetScript();
+    if (!code) return toast('Скрипт ещё загружается — попробуй через пару секунд');
+    try { await navigator.clipboard.writeText(code); toast('Скрипт скопирован — вставь его в Scriptable'); }
+    catch {
+      const el = document.getElementById('widget-code');
+      el.closest('details').open = true;
+      el.value = code; el.focus(); el.select();
+      toast('Скопируй текст из поля вручную: выделить всё → Скопировать');
+    }
   },
   'copy': async (btn) => {
     try { await navigator.clipboard.writeText(btn.dataset.value); toast('Скопировано'); }
