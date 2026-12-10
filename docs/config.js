@@ -10,5 +10,5 @@
 //  данные защищены правилами доступа (row level security) из supabase/schema.sql.
 //  НИКОГДА не клади сюда service_role / secret key.
 // =====================================================================
-export const SUPABASE_URL = '';
-export const SUPABASE_KEY = '';
+export const SUPABASE_URL = 'https://lfvzeodmaxeexoiblbug.supabase.co';
+export const SUPABASE_KEY = 'sb_publishable_W4v-EeiknfkPXLZVlLi_Gg_Qfc4p9hb';
