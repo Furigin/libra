@@ -1,0 +1,34 @@
+{
+  "_help": "Правила, что считать игрой. Правка подхватывается сама в течение 10 секунд, перезапуск не нужен. Проверить, что видит программа: python detect.py",
+
+  "poll_seconds": 5,
+  "grace_seconds": 60,
+  "_grace_help": "Если отвлёкся от игры меньше чем на grace_seconds (например, alt-tab в Discord), игровая сессия не рвётся. Максимум 120.",
+
+  "afk_minutes": 5,
+  "_afk_help": "Игра (type=game) не считается, если мышь и клавиатура не трогались столько минут. Видео (type=video) считается и без ввода.",
+
+  "ignore_video_during_study": true,
+  "_ignore_help": "Если на сайте идёт учёба, YouTube не считается игрой: вдруг ты смотришь лекцию. Игры считаются всегда.",
+
+  "steam_auto": true,
+  "steam_exclude": ["Wallpaper Engine", "Steamworks Shared"],
+  "_steam_help": "Любой exe из папки steamapps\\common считается игрой, названием будет папка игры.",
+
+  "browsers": ["chrome.exe", "msedge.exe", "firefox.exe", "opera.exe", "browser.exe", "brave.exe", "vivaldi.exe", "yandex.exe"],
+
+  "rules": [
+    {
+      "label": "Minecraft",
+      "type": "game",
+      "process": ["javaw.exe", "java.exe"],
+      "title": "Minecraft",
+      "exclude_cmdline": ["devlaunch"],
+      "_help": "exclude_cmdline: если окно Minecraft запущено из IDE (тест мода), его не считаем. Если тестовый клиент всё равно ловится, допиши сюда кусок его командной строки (посмотреть: python detect.py)."
+    },
+    { "label": "YouTube", "type": "video", "process": "@browsers", "title": "(^|[-—–|] )YouTube\\b" },
+    { "label": "TikTok", "type": "video", "process": "@browsers", "title": "TikTok" },
+    { "label": "TikTok", "type": "video", "process": ["tiktok.exe", "applicationframehost.exe"], "title": "TikTok" },
+    { "label": "Twitch", "type": "video", "process": "@browsers", "title": "(^|[-—–|] )Twitch\\b" }
+  ]
+}

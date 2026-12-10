@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="112" fill="#0f1115"/>
+  <circle cx="256" cy="256" r="150" fill="none" stroke="#1e222b" stroke-width="56"/>
+  <!-- зелёная дуга — учёба, коралловая — игра -->
+  <circle cx="256" cy="256" r="150" fill="none" stroke="#34d399" stroke-width="56" stroke-linecap="round"
+          pathLength="100" stroke-dasharray="62 100" transform="rotate(-90 256 256)"/>
+  <circle cx="256" cy="256" r="150" fill="none" stroke="#fb7185" stroke-width="56" stroke-linecap="round"
+          pathLength="100" stroke-dasharray="22 100" stroke-dashoffset="-70" transform="rotate(-90 256 256)"/>
+</svg>

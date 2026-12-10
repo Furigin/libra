@@ -1,0 +1,9 @@
+# Секреты агента (пароль от аккаунта)
+.env
+agent/.env
+
+# Служебные файлы агента
+agent/agent.log*
+agent/agent_state.json
+__pycache__/
+*.pyc
