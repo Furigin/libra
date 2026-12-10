@@ -8,7 +8,7 @@
 // =====================================================================
 
 import * as C from './core.js';
-import { Store, cloudConfigured } from './store.js';
+import { Store, cloudConfigured, SUPABASE_URL, SUPABASE_KEY } from './store.js';
 
 const store = new Store();
 let settings = C.mergeSettings();
@@ -407,11 +407,11 @@ function renderHome() {
             <span class="dot ${s.kind}"></span>
             <div class="active-info">
               <div class="active-label">${esc(s.label || KIND_NAME[s.kind])}</div>
-              <div class="muted small">${KIND_NAME[s.kind]}${s.source === 'agent' ? ' · заметила программа на ПК' : ''}${s.kind === 'study' ? ` · ×${s.ratio}` : ''}</div>
+              <div class="muted small">${KIND_NAME[s.kind]}${s.source === 'agent' ? ' · заметила программа на ПК' : ''}${s.source === 'phone' ? ' · с iPhone' : ''}${s.kind === 'study' ? ` · ×${s.ratio}` : ''}</div>
             </div>
             <span class="mono" id="dur-${s.id}"></span>
             ${s.source === 'manual' && s.kind === 'study' ? `<button class="btn small ghost" data-action="study-pause">Пауза</button>` : ''}
-            ${s.source === 'manual' ? `<button class="btn small ghost" data-action="stop" data-id="${s.id}">Стоп</button>` : ''}
+            ${s.source !== 'agent' ? `<button class="btn small ghost" data-action="stop" data-id="${s.id}">Стоп</button>` : ''}
           </div>`).join('')}
       </div>` : ''}
 
@@ -633,7 +633,7 @@ function renderHistory() {
             <button class="hist-row" data-action="edit" data-id="${s.id}">
               <span class="dot ${s.kind}"></span>
               <span class="hist-main">
-                <span>${esc(s.label || KIND_NAME[s.kind])}${s.source === 'agent' ? ' <span class="badge">ПК</span>' : ''}${s.bonus_pct > 0 ? ' <span class="badge">помодоро</span>' : ''}</span>
+                <span>${esc(s.label || KIND_NAME[s.kind])}${s.source === 'agent' ? ' <span class="badge">ПК</span>' : ''}${s.source === 'phone' ? ' <span class="badge">iPhone</span>' : ''}${s.bonus_pct > 0 ? ' <span class="badge">помодоро</span>' : ''}</span>
                 <span class="muted small">${s.kind === 'adjust' ? esc(s.note || 'поправка') : `${C.fmtTime(a)}–${running ? 'сейчас' : C.fmtTime(b)} · ${C.fmtMin((b - a) / C.MIN)}`}</span>
               </span>
               <span class="hist-eff ${eff > 0 ? 'plus' : eff < 0 ? 'minus' : ''}">${eff === 0 ? '' : (eff > 0 ? '+' : '') + C.fmtMin(eff)}</span>
@@ -770,6 +770,11 @@ function renderSettings() {
       </div>
     </div>
 
+    <div class="card" id="iphone-card">
+      <div class="card-title">iPhone: автоучёт приложений</div>
+      ${iphoneSection()}
+    </div>
+
     <div class="card">
       <div class="card-title">Напоминания «не засиживайся»</div>
       <div class="grid2">
@@ -821,6 +826,51 @@ function syncSection() {
       <button class="btn ghost small" data-action="sync-now">Синхронизировать</button>
       <button class="btn ghost small danger" data-action="logout">Выйти</button>
     </div>`;
+}
+
+// ---------- iPhone: автоматизации «Команд» ----------
+// iPhone при открытии/закрытии выбранных приложений шлёт POST на phone_event с секретным кодом.
+function iphoneSection() {
+  if (store.mode !== 'cloud' || !store.user) {
+    return '<p class="muted small">Нужен вход в аккаунт: время с iPhone записывается в облако.</p>';
+  }
+  const secret = store.profile.phone_secret;
+  if (!secret) {
+    return `<p class="muted small">iPhone сам будет засекать игры, TikTok, YouTube — через автоматизации в приложении «Команды»: открыл приложение — пошла игра, закрыл — остановилась.</p>
+      <button class="btn primary" data-action="iphone-enable">Включить</button>`;
+  }
+  const url = `${SUPABASE_URL}/rest/v1/rpc/phone_event`;
+  const copy = (label, value) => `
+    <div class="copy-row">
+      <span class="muted small">${label}</span>
+      <code>${esc(value)}</code>
+      <button class="btn small ghost" data-action="copy" data-value="${esc(value)}">Копировать</button>
+    </div>`;
+  return `
+    <p class="muted small">Сделай это один раз на iPhone (лучше открыть эту страницу прямо на телефоне — так удобнее копировать).</p>
+    <ol class="steps">
+      <li>Открой <b>Команды</b> → вкладка <b>Автоматизация</b> → <b>+</b> → <b>Приложение</b>.</li>
+      <li><b>Выбрать</b>: отметь TikTok, YouTube, игры — всё, что считать игрой. Отметь <b>«Открыто»</b> (не «Закрыто»). Выбери <b>«Запускать сразу»</b> и выключи «Уведомлять при запуске». Далее.</li>
+      <li><b>Новая пустая автоматизация</b> → <b>Добавить действие</b> → найди <b>«Получить содержимое URL»</b>.</li>
+      <li>Вставь URL (ниже). Нажми стрелку <b>›</b> у действия: <b>Метод — POST</b>.</li>
+      <li><b>Заголовки → Добавить новый заголовок</b>: ключ <code>apikey</code>, значение — ключ ниже.</li>
+      <li><b>Текст запроса — JSON</b>. Добавь два поля типа «Текст»: <code>s</code> = код ниже, <code>e</code> = <code>open</code>. Готово.</li>
+      <li>Повтори всё то же самое для тех же приложений, но с отметкой <b>«Закрыто»</b> и <code>e</code> = <code>close</code>.</li>
+    </ol>
+    ${copy('URL', url)}
+    ${copy('apikey', SUPABASE_KEY)}
+    ${copy('s (код)', secret)}
+    <p class="muted small">Если «закрыто» не сработает (телефон сел), игра с iPhone всё равно засчитается максимум 2 часа подряд. В истории такие записи помечены «iPhone».</p>
+    <div class="btn-row">
+      <button class="btn ghost small" data-action="iphone-test">Проверить связь</button>
+      <button class="btn ghost small danger" data-action="iphone-reset">Сменить код</button>
+    </div>
+    <p class="muted small">Код — как пароль только для записи игры: не публикуй его. «Сменить код» отключит старые автоматизации, их нужно будет поправить.</p>`;
+}
+
+function newPhoneSecret() {
+  const bytes = crypto.getRandomValues(new Uint8Array(24));
+  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
 function setSetting(path, value) {
@@ -876,6 +926,20 @@ const actions = {
   'study-pause': studyPause,
   'study-resume': studyResume,
   'study-clear': clearStudyPaused,
+  'iphone-enable': async () => { await store.setPhoneSecret(newPhoneSecret()); renderSettings(); },
+  'iphone-reset': async () => {
+    if (!confirm('Сменить код? Автоматизации на iPhone со старым кодом перестанут работать.')) return;
+    await store.setPhoneSecret(newPhoneSecret());
+    renderSettings();
+  },
+  'iphone-test': async () => {
+    try { toast('Связь есть: ' + await store.testPhoneEvent(store.profile.phone_secret)); }
+    catch (e) { toast('Не работает: ' + e.message); }
+  },
+  'copy': async (btn) => {
+    try { await navigator.clipboard.writeText(btn.dataset.value); toast('Скопировано'); }
+    catch { prompt('Скопируй вручную:', btn.dataset.value); }
+  },
   'stop': (btn) => { const s = store.sessions.get(btn.dataset.id); if (s) return endSession(s); },
   'add-entry': () => openEntry(null),
   'edit': (btn) => openEntry(btn.dataset.id),

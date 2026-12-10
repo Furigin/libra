@@ -185,6 +185,13 @@ input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--study); 
 .hist-eff.minus { color: var(--play); }
 .badge { font-size: 11px; padding: 1px 6px; border-radius: 6px; background: var(--card-2); color: var(--muted); vertical-align: middle; }
 
+/* ---------- iPhone: инструкция и поля для копирования ---------- */
+.steps { padding-left: 20px; margin: 8px 0 12px; font-size: 14px; line-height: 1.5; }
+.steps li { margin-bottom: 6px; }
+code { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 1px 6px; font-size: 13px; }
+.copy-row { display: grid; grid-template-columns: 70px 1fr auto; gap: 8px; align-items: center; margin-bottom: 8px; }
+.copy-row code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block; padding: 6px 8px; }
+
 /* ---------- нижнее меню ---------- */
 .tabs {
   position: fixed; left: 0; right: 0; bottom: 0; z-index: 10;

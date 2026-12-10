@@ -21,6 +21,7 @@ const SESSION_DEFAULTS = {
 };
 
 export const cloudConfigured = Boolean(SUPABASE_URL && SUPABASE_KEY);
+export { SUPABASE_URL, SUPABASE_KEY };
 
 export class Store {
   constructor() {
@@ -152,6 +153,28 @@ export class Store {
     const { data: prof, error } = await this.client.from('profiles').select('*').maybeSingle();
     if (error) throw error;
     if (prof && !this.profilePending) this.profile = { settings: prof.settings, state: prof.state, updated_at: prof.updated_at };
+    if (prof) this.profile.phone_secret = prof.phone_secret || null;
+  }
+
+  // ---------- iPhone: секретный код для автоматизаций «Команд» ----------
+  async setPhoneSecret(secret) {
+    const { error } = await this.client.from('profiles').upsert({ user_id: this.user.id, phone_secret: secret });
+    if (error) throw error;
+    this.profile.phone_secret = secret;
+    this._saveCache();
+    this.onChange();
+  }
+
+  // Тот же вызов, что делает iPhone — чтобы проверить, что код рабочий
+  async testPhoneEvent(secret) {
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/rpc/phone_event`, {
+      method: 'POST',
+      headers: { apikey: SUPABASE_KEY, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ s: secret, e: 'close' }),
+    });
+    const body = await res.json().catch(() => null);
+    if (!res.ok) throw new Error(body?.message || `HTTP ${res.status}`);
+    return body;
   }
 
   // ---------- аккаунт ----------
