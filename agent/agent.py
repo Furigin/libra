@@ -126,12 +126,25 @@ class Agent:
         self.sessions[row["id"]] = dict(row)
         self.save_state()
 
-    # ---------- игровая сессия ----------
+    # ---------- сессия, которую засекла программа (игра или учёба) ----------
+    def study_ratio(self, label: str) -> float:
+        """Коэффициент учёбы: предмет с таким же названием → первый предмет → 2 (как на сайте и в phone_event)."""
+        subjects = (self.profile.get("settings") or {}).get("subjects") or []
+        for s in subjects:
+            if str(s.get("name", "")).lower() == label.lower():
+                return float(s.get("ratio") or 1)
+        return float(subjects[0].get("ratio") or 1) if subjects else 2.0
+
     def open_session(self, act: detect.Activity, t: float):
+        study = act.type == "study"
+        settings = self.profile.get("settings") or {}
         self.current = {
-            "id": str(uuid.uuid4()), "kind": "play", "label": act.label, "source": "agent",
-            "started_at": iso(t), "ended_at": None, "planned_end": None, "heartbeat_at": iso(t),
-            "ratio": 1, "bonus_pct": 0, "bonus_min": 0, "note": "", "deleted": False,
+            "id": str(uuid.uuid4()), "kind": "study" if study else "play", "label": act.label, "source": "agent",
+            "started_at": iso(t), "ended_at": None, "heartbeat_at": iso(t),
+            # учёба засчитывается не дольше maxStudyMin подряд — как секундомер на сайте
+            "planned_end": iso(t + settings.get("maxStudyMin", 120) * 60_000) if study else None,
+            "ratio": self.study_ratio(act.label) if study else 1,
+            "bonus_pct": 0, "bonus_min": 0, "note": "", "deleted": False,
         }
         self.last_seen = t
         self.last_heartbeat = t
@@ -161,6 +174,8 @@ class Agent:
         act = detect.match(win, self.cfg)
         if act and act.type == "game" and detect.idle_seconds() > self.cfg.get("afk_minutes", 5) * 60:
             act = None  # игра открыта, но тебя нет
+        if act and act.type == "study" and detect.idle_seconds() > self.cfg.get("afk_study_minutes", 10) * 60:
+            act = None  # сайт для учёбы открыт, но тебя нет
         if act and act.type == "video" and self.cfg.get("ignore_video_during_study", True) and self.study_active(t):
             act = None  # во время учёбы видео не считаем
 
@@ -168,9 +183,16 @@ class Agent:
             print(f"[{time.strftime('%H:%M:%S')}] {win.process if win else '-'} | {(win.title if win else '')[:50]!r} => {act}", flush=True)
             return
 
+        # Учёба упёрлась в лимит maxStudyMin: закрываем кусок на лимите и, если ты всё ещё на сайте,
+        # ниже сразу откроется новый (присутствие проверяем по мыши/клавиатуре, так что «забыть выключить» нельзя)
+        if self.current and self.current.get("planned_end") and t >= B.ms(self.current["planned_end"]):
+            self.last_seen = min(self.last_seen, B.ms(self.current["planned_end"]))
+            self.close_session()
+
         grace = min(self.cfg.get("grace_seconds", 60), 120) * 1000
         if act:
-            if self.current and self.current["label"] == act.label:
+            same_kind = self.current and self.current["kind"] == ("study" if act.type == "study" else "play")
+            if self.current and same_kind and self.current["label"] == act.label:
                 self.last_seen = t
             else:
                 self.close_session()
@@ -319,14 +341,17 @@ class Agent:
         return f"Баланс: {bal}" + ("" if self.online else " (нет связи)")
 
     def current_text(self) -> str:
-        return f"Сейчас: {self.current['label']}" if self.current else "Сейчас: ничего не засекаю"
+        if not self.current:
+            return "Сейчас: ничего не засекаю"
+        what = "учёба" if self.current["kind"] == "study" else "игра"
+        return f"Сейчас: {self.current['label']} ({what})"
 
     def update_tray(self):
         if not self.icon:
             return
         t = now_ms()
         if self.current:
-            mode = "play"
+            mode = "study" if self.current["kind"] == "study" else "play"
         elif self.study_active(t):
             mode = "study"
         else:

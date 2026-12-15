@@ -7,6 +7,8 @@
 
   "afk_minutes": 5,
   "_afk_help": "Игра (type=game) не считается, если мышь и клавиатура не трогались столько минут. Видео (type=video) считается и без ввода.",
+  "afk_study_minutes": 10,
+  "_afk_study_help": "Учёба (type=study) не считается, если мышь и клавиатура не трогались столько минут (читаешь — иногда листай).",
 
   "ignore_video_during_study": true,
   "_ignore_help": "Если на сайте идёт учёба, YouTube не считается игрой: вдруг ты смотришь лекцию. Игры считаются всегда.",
@@ -17,7 +19,9 @@
 
   "browsers": ["chrome.exe", "msedge.exe", "firefox.exe", "opera.exe", "browser.exe", "brave.exe", "vivaldi.exe", "yandex.exe"],
 
+  "_rules_help": "type: game / video — игра (тратит баланс), study — учёба (пополняет, коэффициент — предмет с таким же названием, как label, иначе первый предмет).",
   "rules": [
+    { "label": "Slovake", "type": "study", "process": "@browsers", "title": "slovake\\.eu" },
     {
       "label": "Minecraft",
       "type": "game",
