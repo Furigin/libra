@@ -864,7 +864,7 @@ function iphoneSection() {
     ${copy('URL', url)}
     ${copy('apikey', SUPABASE_KEY)}
     ${copy('s (код)', secret)}
-    <p class="muted small">Если «закрыто» не сработает (телефон сел), игра с iPhone всё равно засчитается максимум 2 часа подряд. В истории такие записи помечены «iPhone».</p>
+    <p class="muted small">Если «закрыто» не придёт (заблокировал экран прямо в приложении, сел телефон), игра засчитается как 30 минут. Чтобы считалось точно, сверни приложение перед блокировкой. В истории такие записи помечены «iPhone».</p>
     <div class="btn-row">
       <button class="btn ghost small" data-action="iphone-test">Проверить связь</button>
       <button class="btn ghost small danger" data-action="iphone-reset">Сменить код</button>
