@@ -300,7 +300,7 @@ async function tickInner() {
 }
 
 // ---------- Напоминания ----------
-// Такие же есть в agent/agent.py (check_reminders) — тексты и правила держим одинаковыми.
+// Это для телефона и браузера. У программы на ПК свои, подробнее: agent/notices.py
 const remindSeen = {};     // «блок игры/учёбы» -> сколько раз уже напомнили
 let lastGoalRemind = 0;
 
@@ -781,6 +781,10 @@ function renderSettings() {
         <label class="field">Отдохни от игры каждые, мин (0 — выкл) ${num('remind.playEveryMin', settings.remind.playEveryMin, 'min="0"')}</label>
         <label class="field">Перерыв в учёбе каждые, мин (0 — выкл) ${num('remind.studyEveryMin', settings.remind.studyEveryMin, 'min="0"')}</label>
         <label class="field">Напомнить про цель дня после, ч (0 — выкл) ${num('remind.goalHour', settings.remind.goalHour, 'min="0" max="23"')}</label>
+        <label class="field">ПК: спина, вода, глаза каждые, мин (0 — выкл) ${num('remind.careEveryMin', settings.remind.careEveryMin, 'min="0"')}</label>
+        <label class="field">ПК: гнать спать после, ч ночи (0 — выкл) ${num('remind.nightHour', settings.remind.nightHour, 'min="0" max="5"')}</label>
+        <label class="field check"><input type="checkbox" data-setting="remind.startNote" ${settings.remind.startNote ? 'checked' : ''}> ПК: сообщать «Засёк: игра»</label>
+        <label class="field check"><input type="checkbox" data-setting="remind.popupSound" ${settings.remind.popupSound ? 'checked' : ''}> ПК: звук уведомлений</label>
       </div>
       <p class="muted small">Считается время подряд: короткий alt-tab не сбрасывает счётчик, перерыв помодоро сбрасывает.</p>
     </div>
@@ -965,6 +969,7 @@ function showTab(tab) {
   for (const b of document.querySelectorAll('.tabs button')) b.classList.toggle('active', b.dataset.tab === tab);
   for (const v of document.querySelectorAll('.view')) v.hidden = v.id !== `view-${tab}`;
   renderCurrent();
+  if (IN_APP) updatePcCard();
   window.scrollTo(0, 0);
 }
 
@@ -988,6 +993,11 @@ const actions = {
   'study-pause': studyPause,
   'study-resume': studyResume,
   'study-clear': clearStudyPaused,
+  'pc-classify': async (btn) => {
+    const api = await pywebviewApi();
+    await updatePcCard(await api.classify(btn.dataset.key, btn.dataset.kind));
+    toast({ play: 'Теперь это игра', study: 'Теперь это учёба', ignore: 'Больше не спрошу' }[btn.dataset.kind]);
+  },
   'iphone-enable': async () => { await store.setPhoneSecret(newPhoneSecret()); renderSettings(); },
   'iphone-reset': async () => {
     if (!confirm('Сменить код? Автоматизации на iPhone со старым кодом перестанут работать.')) return;
@@ -1133,6 +1143,40 @@ function pywebviewApi() {
     setTimeout(() => resolve(null), 5000);
   });
 }
+
+// Карточка «Программа на ПК»: что программа видит сейчас и что она не узнала
+let pcHtml = '';
+async function updatePcCard(status) {
+  const el = document.getElementById('pc-card');
+  el.hidden = !IN_APP || ui.tab !== 'home' || !store.user;
+  if (el.hidden) return;
+  try {
+    if (!status) status = await (await pywebviewApi())?.get_status?.();
+  } catch (e) { console.warn(e); }
+  if (!status) { el.hidden = true; return; } // старая версия программы: карточки ещё нет
+  const act = status.activity;
+  const html = `
+    <div class="card pc-card">
+      <div class="active-row">
+        <span class="dot ${act ? act.kind : ''}"></span>
+        <div class="active-info">
+          <div class="active-label">${act ? `${act.kind === 'study' ? 'Учёба' : 'Игра'}: ${esc(act.label)}` : 'Программа ничего не засекает'}</div>
+          <div class="muted small">Вижу: ${esc(status.seen || 'рабочий стол')}${status.muted ? ' · уведомления выключены на час' : ''}</div>
+        </div>
+      </div>
+      ${status.unknown.length ? `
+        <div class="muted small pc-ask">Это я не считаю. Что это?</div>
+        ${status.unknown.map((u) => `
+          <div class="pc-row">
+            <span class="pc-name" title="${esc(u.name)}">${esc(u.name)} <span class="muted small">${C.fmtMin(u.min)}</span></span>
+            <button class="btn small ghost" data-action="pc-classify" data-key="${esc(u.key)}" data-kind="play">Игра</button>
+            <button class="btn small ghost" data-action="pc-classify" data-key="${esc(u.key)}" data-kind="study">Учёба</button>
+            <button class="btn small ghost" data-action="pc-classify" data-key="${esc(u.key)}" data-kind="ignore">Не считать</button>
+          </div>`).join('')}` : ''}
+    </div>`;
+  if (html !== pcHtml) { el.innerHTML = html; pcHtml = html; } // не трогаем кнопки, если ничего не поменялось
+}
+if (IN_APP) setInterval(updatePcCard, 3000);
 
 async function appAutoLogin() {
   if (!IN_APP || store.mode !== 'cloud' || store.user) return;

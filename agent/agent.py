@@ -1,11 +1,12 @@
-"""StudyBalance-агент: значок в трее, который сам засекает игры, YouTube и TikTok.
+"""StudyBalance-агент: значок в трее, который сам засекает игры, сайты и учёбу.
 
 Как работает:
-  - раз в poll_seconds смотрит активное окно (detect.py) и сверяет с правилами config.json;
-  - началась игра — создаёт сессию play в Supabase, закончилась — закрывает её;
+  - раз в poll_seconds смотрит активное окно и адрес сайта (detect.py) и сверяет с config.json;
+  - началась игра или учёба — создаёт сессию в Supabase, закончилась — закрывает её;
   - пока игра идёт, раз в 30 с обновляет heartbeat_at. Если ПК выключили, сайт сам
     поймёт, что сессия оборвалась, по старому heartbeat;
-  - показывает уведомления Windows: «время кончается», «фокус окончен», «перерыв окончен».
+  - показывает уведомления поверх игр (notices.py и popup.py);
+  - незнакомые сайты и программы копит в unknown.json, чтобы ты отметил их в окне программы.
 
 Запуск:  pythonw agent.py   (без окна консоли)  или  python agent.py  (с логом в консоли)
 Проверка правил без облака:  python agent.py --dry
@@ -19,16 +20,21 @@ import time
 import uuid
 import webbrowser
 import winreg
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 import balance as B
 import detect
 from icon import draw_icon
+from notices import Notices
 
 HERE = Path(__file__).resolve().parent
 STATE_FILE = HERE / "agent_state.json"     # незакрытая сессия и неотправленные строки
+MY_RULES_FILE = HERE / "my_rules.json"     # что ты сам отметил в окне: игра / учёба / не считать
+UNKNOWN_FILE = HERE / "unknown.json"       # незнакомые сайты и программы: сколько секунд на них провёл
+SLEEP_GAP_MS = 120_000                      # цикл молчал дольше — значит, компьютер спал
+UNKNOWN_SHOW_SEC = 180                      # показываем в списке после 3 минут
 HEARTBEAT_EVERY = 30                        # сек
 PULL_EVERY = 30                             # сек, как часто забирать данные с сервера
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -39,6 +45,17 @@ log = logging.getLogger("agent")
 
 def now_ms() -> float:
     return time.time() * 1000
+
+
+def load_json(path: Path) -> dict:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_json(path: Path, data: dict):
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
 
 
 def iso(ms_value: float) -> str:
@@ -84,14 +101,20 @@ class Agent:
         self.last_sync_iso = None
         self.online = False
         self.balance = None
-        self.prev_balance = None
-        self.notified_pomo = set() # какие концы фаз помодоро уже объявили
-        self.remind_seen = {}      # «блок игры/учёбы» -> сколько раз уже напомнили
-        self.last_goal_remind = 0.0
+        self.last_step = 0.0       # когда был прошлый шаг: по разрыву узнаём, что ПК спал
+        self.urls = detect.UrlReader()
+        self.my_rules = load_json(MY_RULES_FILE)
+        self.unknown = load_json(UNKNOWN_FILE)   # ключ -> {"name", "sec", "asked"}
+        self.last_unknown_save = 0.0
+        self.seen_text = ""        # что сейчас на экране (для окна программы)
         self.icon = None
         self.window = None         # окно программы (pywebview)
         self.stop_event = threading.Event()
+        self.notices = Notices(self)
         self.restore_state()
+
+    def now(self) -> float:
+        return now_ms()
 
     # ---------- конфиг ----------
     def reload_config(self):
@@ -149,7 +172,8 @@ class Agent:
         self.last_seen = t
         self.last_heartbeat = t
         self.queue(self.current)
-        log.info("старт: %s", act.label)
+        log.info("старт: %s (%s)", act.label, act.type)
+        self.notices.started(self.current, t)
         self.update_tray()
 
     def close_session(self):
@@ -160,27 +184,81 @@ class Agent:
         self.current["heartbeat_at"] = iso(self.last_seen)
         self.queue(self.current)
         log.info("стоп: %s", self.current["label"])
+        self.notices.ended(self.current, now_ms())
         self.current = None
         self.update_tray()
 
     def study_active(self, t: float) -> bool:
         return any(s["kind"] == "study" and B.is_active(s, t) for s in self.sessions.values())
 
+    def other_study_active(self, t: float) -> bool:
+        """Учёба уже идёт с сайта или телефона — второй раз её не считаем."""
+        return any(s["kind"] == "study" and s.get("source") != "agent" and B.is_active(s, t) for s in self.sessions.values())
+
+    # ---------- незнакомые сайты и программы ----------
+    def track_unknown(self, win, t: float, dt: float):
+        key = detect.unknown_key(win, self.cfg) if win else None
+        if not key or key in self.my_rules:
+            return
+        item = self.unknown.setdefault(key, {"name": win.domain or win.process.removesuffix(".exe"), "sec": 0})
+        item["sec"] += dt / 1000
+        if item["sec"] > 600 and not item.get("asked"):
+            item["asked"] = True
+            # название не пишем: уведомление видно на экране, а сайт бывает личным
+            self.notices.send("Нашёл новое, пока не считаю", "Открой StudyBalance и отметь: это игра или учёба?", "warn")
+        if t - self.last_unknown_save > 60_000:
+            self.last_unknown_save = t
+            save_json(UNKNOWN_FILE, self.unknown)
+
+    def unknown_list(self) -> list[dict]:
+        rows = [{"key": k, "name": v["name"], "min": int(v["sec"] // 60)}
+                for k, v in self.unknown.items() if v["sec"] >= UNKNOWN_SHOW_SEC and k not in self.my_rules]
+        return sorted(rows, key=lambda x: -x["min"])[:8]
+
+    def classify(self, key: str, kind: str):
+        """Твой ответ из окна: play / study / ignore."""
+        if key not in self.unknown or kind not in ("play", "study", "ignore"):
+            return
+        play_type = "video" if key.startswith("site:") else "game"
+        self.my_rules[key] = {"type": play_type if kind == "play" else kind, "label": self.unknown[key]["name"]}
+        save_json(MY_RULES_FILE, self.my_rules)
+        self.unknown.pop(key, None)
+        save_json(UNKNOWN_FILE, self.unknown)
+        log.info("отмечено: %s — %s", key, kind)
+
     # ---------- один шаг цикла ----------
     def step(self):
         self.reload_config()
         t = now_ms()
+        dt = t - self.last_step if self.last_step else 0
+        self.last_step = t
+        if dt > SLEEP_GAP_MS:
+            # Компьютер спал: закрываем сессию на моменте, когда игру видели до сна
+            log.info("пауза %d мин (сон или выключенный экран) — её не считаю", dt // 60_000)
+            self.close_session()
+            dt = 0
+
         win = detect.foreground_window()
-        act = detect.match(win, self.cfg)
-        if act and act.type == "game" and detect.idle_seconds() > self.cfg.get("afk_minutes", 5) * 60:
-            act = None  # игра открыта, но тебя нет
-        if act and act.type == "study" and detect.idle_seconds() > self.cfg.get("afk_study_minutes", 10) * 60:
-            act = None  # сайт для учёбы открыт, но тебя нет
+        if win and win.process in self.cfg["browsers"]:
+            win.url = self.urls.read(win)
+        act = detect.match(win, self.cfg, self.my_rules)
+        idle = detect.idle_seconds()
+        self.seen_text = f"{win.process.removesuffix('.exe')}{' · ' + win.domain if win.domain else ''}" if win else ""
+        if act is None and idle < 120 and not self.dry:
+            self.track_unknown(win, t, dt)
+
+        if act and idle > self.cfg["afk_minutes"].get(act.type, 10) * 60:
+            # Тебя нет за компьютером. Для игр и учёбы конец — последнее нажатие, а не «сейчас»
+            if self.current and act.type != "video":
+                self.last_seen = max(B.ms(self.current["started_at"]), min(self.last_seen, t - idle * 1000))
+            act = None
+        if act and act.type == "study" and self.other_study_active(t):
+            act = None
         if act and act.type == "video" and self.cfg.get("ignore_video_during_study", True) and self.study_active(t):
             act = None  # во время учёбы видео не считаем
 
         if self.dry:
-            print(f"[{time.strftime('%H:%M:%S')}] {win.process if win else '-'} | {(win.title if win else '')[:50]!r} => {act}", flush=True)
+            print(f"[{time.strftime('%H:%M:%S')}] {win.process if win else '-'} | {(win.url or win.title if win else '')[:50]!r} => {act}", flush=True)
             return
 
         # Учёба упёрлась в лимит maxStudyMin: закрываем кусок на лимите и, если ты всё ещё на сайте,
@@ -207,7 +285,9 @@ class Agent:
             self.queue(self.current)
 
         self.sync(t)
-        self.check_notifications(t)
+        rows = list(self.sessions.values())
+        self.balance = B.compute_balance(rows, t)
+        self.notices.check(t, rows, idle)
 
     # ---------- обмен с сервером ----------
     def sync(self, t: float):
@@ -247,94 +327,6 @@ class Agent:
                 s["ended_at"] = s.get("heartbeat_at") or s["started_at"]
                 self.queue(s)
 
-    # ---------- уведомления ----------
-    def notify(self, title: str, text: str):
-        log.info("уведомление: %s — %s", title, text)
-        if self.icon:
-            try:
-                self.icon.notify(text, title)
-            except Exception as e:
-                log.warning("уведомление не показалось: %s", e)
-
-    def check_notifications(self, t: float):
-        settings = self.profile.get("settings") or {}
-        rows = list(self.sessions.values())
-        self.balance = B.compute_balance(rows, t)
-
-        # Время кончается — только пока играешь
-        playing = any(s["kind"] == "play" and B.is_active(s, t) for s in rows)
-        if playing and self.prev_balance is not None:
-            warn = settings.get("warnLeftMin", 10)
-            debt = settings.get("debtLimitMin", 30)
-
-            def crossed(x):
-                return self.prev_balance > x >= self.balance
-
-            if crossed(warn):
-                self.notify("Игровое время заканчивается", f"Осталось {B.fmt_min(self.balance)}.")
-            if crossed(0):
-                self.notify("Игровое время закончилось", "Дальше — в долг. Пора учиться.")
-            if crossed(-debt):
-                self.notify("Лимит долга превышен", f"Минус {B.fmt_min(-self.balance)}. Закругляйся.")
-        self.prev_balance = self.balance
-
-        # Помодоро, запущенный на сайте
-        pomo = (self.profile.get("state") or {}).get("pomo")
-        if pomo and pomo.get("phase") in ("focus", "break"):
-            _, events = B.advance_pomo(pomo, settings, t)
-            key = (pomo.get("phaseEnd"), tuple(events))
-            if events and key not in self.notified_pomo:
-                self.notified_pomo.add(key)
-                if "breakDone" in events:
-                    self.notify("Перерыв окончен", "Пора обратно — жми «Начать фокус».")
-                elif "focusDone" in events:
-                    self.notify("Фокус окончен", "Перерыв! Встань, разомнись.")
-
-        self.check_reminders(t, rows, settings)
-
-    def check_reminders(self, t: float, rows: list[dict], settings: dict):
-        """«Играешь уже N мин — отдохни», «учишься без перерыва», «цель дня не выполнена».
-        Такие же правила в docs/js/app.js (checkReminders) — держим одинаковыми."""
-        r = {"playEveryMin": 30, "studyEveryMin": 50, "goalHour": 19, **(settings.get("remind") or {})}
-        rules = [
-            ("play", r["playEveryMin"], lambda m: ("Пора отдохнуть от игры",
-                f"Играешь уже {B.fmt_min(m)}. Встань, разомни спину и глаза минут на 5–10.")),
-            ("study", r["studyEveryMin"], lambda m: ("Сделай перерыв",
-                f"Учишься уже {B.fmt_min(m)} без перерыва. 5–10 минут отдыха — и голова снова варит.")),
-        ]
-        for kind, every, text in rules:
-            if not every:
-                continue
-            block = B.continuous_block(rows, kind, t)
-            if not block:
-                continue
-            start, minutes = block
-            times = int(minutes // every)
-            key = (kind, start)
-            if times >= 1 and self.remind_seen.get(key, 0) < times:
-                self.remind_seen[key] = times
-                title, body = text(minutes)
-                if kind == "play" and self.balance is not None:
-                    body += f" На балансе: {B.fmt_min(self.balance)}."
-                self.notify(title, body)
-
-        # Цель дня: вечером раз в 2 часа, если сейчас не учишься
-        goal_hour = r["goalHour"]
-        now_local = datetime.fromtimestamp(t / 1000)
-        if goal_hour and now_local.hour >= goal_hour and t - self.last_goal_remind > 2 * 3600_000 \
-                and not any(s["kind"] == "study" and B.is_active(s, t) for s in rows):
-            day_start_hour = settings.get("dayStartHour", 4)
-            start = now_local.replace(hour=day_start_hour, minute=0, second=0, microsecond=0)
-            if now_local.hour < day_start_hour:
-                start -= timedelta(days=1)
-            frm = start.timestamp() * 1000
-            studied = B.study_minutes_between(rows, t, frm, frm + 24 * 3600_000)
-            goal = settings.get("dailyGoalMin", 60)
-            if studied < goal:
-                self.last_goal_remind = t
-                self.notify("Цель на сегодня ещё не выполнена",
-                            f"Учёба: {B.fmt_min(studied)} из {B.fmt_min(goal)}. Самое время позаниматься.")
-
     # ---------- трей ----------
     def status_text(self) -> str:
         bal = "?" if self.balance is None else B.fmt_min(self.balance)
@@ -366,12 +358,15 @@ class Agent:
             pass
 
     def run_loop(self):
-        while not self.stop_event.is_set():
-            try:
-                self.step()
-            except Exception:
-                log.exception("ошибка в цикле")
-            self.stop_event.wait(self.cfg.get("poll_seconds", 5))
+        import uiautomation
+        uiautomation.Logger.SetLogFile("")  # не создавать @AutomationLog.txt
+        with uiautomation.UIAutomationInitializerInThread():  # нужно, чтобы читать адрес сайта
+            while not self.stop_event.is_set():
+                try:
+                    self.step()
+                except Exception:
+                    log.exception("ошибка в цикле")
+                self.stop_event.wait(self.cfg.get("poll_seconds", 5))
         # выходим — закрываем идущую сессию и пробуем отправить
         if not self.dry:
             self.close_session()
@@ -381,6 +376,8 @@ class Agent:
             except Exception:
                 pass
             self.save_state()
+            save_json(UNKNOWN_FILE, self.unknown)
+            log.info("программа закрыта")
 
 
 # ---------- автозапуск с Windows ----------
@@ -415,6 +412,7 @@ def main():
 
     agent = Agent(dry=dry)
     if dry:
+        import uiautomation  # noqa: F401 — включает UI Automation в этом потоке
         print("Режим проверки: ничего не отправляю, только показываю, что вижу. Ctrl+C — выход.")
         while True:
             agent.step()
@@ -424,6 +422,7 @@ def main():
         log.info("программа уже запущена — второй экземпляр не нужен")
         return
 
+    log.info("программа запущена")
     import pystray
     import webview
     from pystray import Menu, MenuItem as Item
@@ -438,6 +437,17 @@ def main():
         """То, что сайт в окне может спросить у программы (window.pywebview.api.*)."""
         def get_login(self):
             return {"email": agent.env.get("EMAIL", ""), "password": agent.env.get("PASSWORD", "")}
+
+        def get_status(self):
+            """Для карточки «Программа на ПК» в окне."""
+            cur = agent.current
+            return {"seen": agent.seen_text, "online": agent.online, "unknown": agent.unknown_list(),
+                    "activity": {"label": cur["label"], "kind": cur["kind"]} if cur else None,
+                    "muted": now_ms() < agent.notices.mute_until}
+
+        def classify(self, key, kind):
+            agent.classify(key, kind)
+            return self.get_status()
 
     sep = "&" if "?" in site_url else "?"
     window = webview.create_window(
@@ -478,12 +488,16 @@ def main():
                     result = window.evaluate_js("window.__sbLast")
                     if result:
                         break
-                agent.notify("StudyBalance", result if isinstance(result, str) else fallback)
+                agent.notices.send("StudyBalance", result if isinstance(result, str) else fallback)
             except Exception as e:
                 log.warning("не получилось вызвать сайт: %s", e)
-                agent.notify("StudyBalance", "Окно ещё не загрузилось, попробуй через пару секунд.")
+                agent.notices.send("StudyBalance", "Окно ещё не загрузилось, попробуй через пару секунд.")
             agent.last_pull = 0  # сразу забрать изменения с сервера
         threading.Thread(target=job, daemon=True).start()
+
+    def toggle_mute(*_):
+        n = agent.notices
+        n.mute_until = 0 if now_ms() < n.mute_until else now_ms() + 3600_000
 
     def on_quit(icon, _item):
         quitting.set()
@@ -499,6 +513,9 @@ def main():
         Item("Пауза / продолжить учёбу", lambda *_: run_in_site("togglePause()", "Готово")),
         Item("Начать помодоро", lambda *_: run_in_site("startPomodoro()", "Помодоро запущен")),
         Item("Остановить всё", lambda *_: run_in_site("stopAll()", "Всё остановлено")),
+        Menu.SEPARATOR,
+        Item("Не беспокоить 1 час", toggle_mute, checked=lambda _: now_ms() < agent.notices.mute_until),
+        Item("Показать пример уведомления", lambda *_: agent.notices.send(*agent.notices.phrase("care"), "care", force=True)),
         Menu.SEPARATOR,
         Item("Открыть сайт в браузере", lambda *_: webbrowser.open(site_url)),
         Item("Запускать вместе с Windows", lambda *_: set_autostart(not autostart_enabled()),

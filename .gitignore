@@ -8,3 +8,6 @@ agent/agent_state.json
 __pycache__/
 *.pyc
 agent/webdata/
+agent/my_rules.json
+agent/unknown.json
+@AutomationLog.txt
