@@ -1148,7 +1148,7 @@ function pywebviewApi() {
 let pcHtml = '';
 async function updatePcCard(status) {
   const el = document.getElementById('pc-card');
-  el.hidden = !IN_APP || ui.tab !== 'home' || !store.user;
+  el.hidden = !IN_APP || ui.tab !== 'home' || store.status === 'login';
   if (el.hidden) return;
   try {
     if (!status) status = await (await pywebviewApi())?.get_status?.();

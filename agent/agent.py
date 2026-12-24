@@ -409,6 +409,7 @@ def main():
     if sys.stdout:  # под pythonw консоли нет
         handlers.append(logging.StreamHandler())
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", handlers=handlers)
+    logging.getLogger("comtypes").setLevel(logging.WARNING)  # не засорять лог
 
     agent = Agent(dry=dry)
     if dry:
