@@ -1,3 +1,11 @@
+<a href="https://furigin.github.io/libra/"><img src=".github/cover.png" width="100%" alt="StudyBalance: a window says games are using 98% of your evening, next to it a study timer"></a>
+
+Studying earns minutes, playing spends them. The site runs on phone and PC, and a small Windows program in the tray notices by itself whether a game or study is open.
+
+**[Open the app](https://furigin.github.io/libra/)**
+
+---
+
 # StudyBalance
 
 Учёт учёбы и игрового времени. Учёба зарабатывает минуты, игра их тратит.
